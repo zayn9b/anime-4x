@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Anime 4x</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Anime 4x">
+<meta name="theme-color" content="#111111">
+<style>
+  :root { color-scheme: dark; }
+  body { font: 17px/1.4 -apple-system, system-ui, sans-serif; background: #111; color: #eee; max-width: 32rem; margin: auto;
+         padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
+  input, button { font: inherit; width: 100%; box-sizing: border-box; margin: 8px 0; }
+  button { padding: 14px; border: 0; border-radius: 10px; background: #2f6fed; color: #fff; }
+  progress { width: 100%; }
+  li { list-style: none; margin: 16px 0; overflow-wrap: anywhere; }
+  ul { padding: 0; }
+  a { color: #8ab4ff; }
+  footer { font-size: 13px; color: #999; }
+</style>
+</head>
+<body>
+<h1>Anime 4x</h1>
+<label for="files">Pick images</label>
+<input id="files" type="file" multiple accept="image/*">
+<p id="status" role="status">Keep this screen open while it works.</p>
+<ul id="list"></ul>
+<button id="save" hidden>Save to Photos</button>
+<footer>Runs on your device. Model: <a href="https://openmodeldb.info/models/4x-IllustrationJaNai-V1-ESRGAN">IllustrationJaNai V1</a> by the-database, FP16 ONNX conversion, CC BY-NC-SA 4.0.</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js" integrity="sha384-vdDj+w5K0qlH8UgWJk1y/VQKvheIizpzLGonwCzeCc+ch0GiyjYbnJQvPvRKkbxn" crossorigin="anonymous"></script>
+<script>
+'use strict';
+const T = 128;            // tile size, must match the ONNX export
+const O = 16;             // tile overlap
+const K = 4;              // scale
+const MAX_PIXELS = 6e6;   // shortcut: input cap for iPhone RAM and time, raise if newer phones cope
+const $ = id => document.getElementById(id);
+
+// ---- float16 ----
+function toHalf(v) {      // v in [0, 1]
+  const u = new Uint32Array(new Float32Array([v]).buffer)[0];
+  const e = (u >>> 23) - 112;
+  return e <= 0 ? 0 : (e << 10) + (((u & 0x7fffff) + 0x1000) >>> 13);
+}
+function fromHalf(h) {
+  const e = (h >> 10) & 31, m = h & 1023, s = h & 0x8000 ? -1 : 1;
+  if (e === 31) return m ? NaN : s * Infinity;
+  return s * (e ? 2 ** (e - 15) * (1 + m / 1024) : m * 2 ** -24);
+}
+// ORT wants Float16Array where the browser has it, raw bits in Uint16Array otherwise.
+const BYTE = typeof Float16Array === 'function'
+  ? Float16Array.from({ length: 256 }, (_, i) => i / 255)
+  : Uint16Array.from({ length: 256 }, (_, i) => toHalf(i / 255));
+const toFloat32 = d => d instanceof Uint16Array ? Float32Array.from(d, fromHalf) : Float32Array.from(d);
+
+// ---- tiling ----
+function positions(n) {   // n >= T
+  const p = [];
+  for (let x = 0; x + T < n; x += T - O) p.push(x);
+  p.push(n - T);
+  return p;
+}
+const RAMP = Float32Array.from({ length: T * K }, (_, i) => Math.min(1, (i + 0.5) / (O * K), (T * K - i - 0.5) / (O * K)));
+function weights(p, n) {  // feather weights per tile, summing to 1 at every output pixel
+  const sum = new Float32Array(n * K);
+  for (const x of p) RAMP.forEach((w, i) => sum[x * K + i] += w);
+  return p.map(x => RAMP.map((w, i) => w / sum[x * K + i]));
+}
+
+// ---- streaming PNG (iOS canvas cannot hold a large 4x image) ----
+const CRC = Uint32Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+function chunk(type, data) {
+  const out = new Uint8Array(data.length + 12), view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  let c = 0xffffffff;
+  for (let i = 4; i < data.length + 8; i++) c = CRC[(c ^ out[i]) & 255] ^ (c >>> 8);
+  view.setUint32(data.length + 8, (c ^ 0xffffffff) >>> 0);
+  return out;
+}
+function pngWriter(width, height) {
+  const head = new Uint8Array(13), view = new DataView(head.buffer);
+  view.setUint32(0, width); view.setUint32(4, height);
+  head[8] = 8; head[9] = 2; // 8-bit RGB
+  const zip = new CompressionStream('deflate'), writer = zip.writable.getWriter();
+  const parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', head)];
+  const done = (async () => {
+    const reader = zip.readable.getReader();
+    for (let r; !(r = await reader.read()).done;) parts.push(new Blob([chunk('IDAT', r.value)]));
+  })();
+  return {
+    write: rows => writer.write(rows),
+    async finish() {
+      await writer.close();
+      await done;
+      return new Blob([...parts, chunk('IEND', new Uint8Array(0))], { type: 'image/png' });
+    }
+  };
+}
+
+// ---- upscale: one row of tiles in memory at a time ----
+async function upscale(rgba, W, H, session, onProgress) {
+  const pw = Math.max(W, T), ph = Math.max(H, T);
+  const xs = positions(pw), ys = positions(ph), wx = weights(xs, pw), wy = weights(ys, ph);
+  const stride = pw * K * 3, band = new Float32Array(stride * T * K);
+  const input = new BYTE.constructor(3 * T * T);
+  const png = pngWriter(W * K, H * K);
+  let count = 0;
+
+  for (let r = 0; r < ys.length; r++) {
+    const y0 = ys[r];
+    for (let c = 0; c < xs.length; c++) {
+      const x0 = xs[c];
+      for (let j = 0; j < T; j++) {
+        for (let i = 0; i < T; i++) {   // clamping pads images smaller than a tile
+          const src = (Math.min(y0 + j, H - 1) * W + Math.min(x0 + i, W - 1)) * 4;
+          for (let ch = 0; ch < 3; ch++) input[ch * T * T + j * T + i] = BYTE[rgba[src + ch]];
+        }
+      }
+      const tensor = new ort.Tensor('float16', input, [1, 3, T, T]);
+      const result = (await session.run({ [session.inputNames[0]]: tensor }))[session.outputNames[0]];
+      const out = toFloat32(await result.getData());
+      result.dispose();
+      const n = T * K;
+      for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+          const w = wx[c][i] * wy[r][j], d = j * stride + (x0 * K + i) * 3;
+          for (let ch = 0; ch < 3; ch++) band[d + ch] += out[ch * n * n + j * n + i] * w;
+        }
+      }
+      onProgress(++count / (xs.length * ys.length));
+      await new Promise(f => setTimeout(f)); // let Safari paint
+    }
+
+    // rows above the next tile row are final
+    const top = y0 * K, next = r + 1 < ys.length ? ys[r + 1] * K : ph * K;
+    const rows = Math.max(0, Math.min(next, H * K) - top), len = 1 + W * K * 3;
+    const bytes = new Uint8Array(rows * len);
+    for (let j = 0; j < rows; j++) {
+      bytes[j * len] = 1; // PNG "Sub" filter
+      const prev = [0, 0, 0];
+      for (let i = 0; i < W * K * 3; i++) {
+        const v = band[j * stride + i];
+        if (v !== v) throw new Error('model returned NaN');
+        const b = Math.round(Math.min(1, Math.max(0, v)) * 255);
+        bytes[j * len + 1 + i] = b - prev[i % 3];
+        prev[i % 3] = b;
+      }
+    }
+    if (rows) await png.write(bytes);
+    band.copyWithin(0, (next - top) * stride);
+    band.fill(0, band.length - (next - top) * stride);
+  }
+  return png.finish();
+}
+
+// ---- model ----
+ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+ort.env.wasm.numThreads = 1; // GitHub Pages cannot send the headers threads need
+let session, backend;
+async function load(backends) {
+  let error;
+  for (const name of backends) {
+    try {
+      session = await ort.InferenceSession.create('esrgan.onnx', { executionProviders: [name] });
+      backend = name;
+      return;
+    } catch (e) { error = e; console.warn(name, e); }
+  }
+  throw new Error('Cannot load esrgan.onnx: ' + error.message);
+}
+
+async function decode(file) {
+  const bmp = await createImageBitmap(file);
+  const { width: W, height: H } = bmp;
+  if (W * H > MAX_PIXELS) { bmp.close(); throw new Error(`Too big (${W}x${H}). Max ${MAX_PIXELS / 1e6} MP.`); }
+  const canvas = Object.assign(document.createElement('canvas'), { width: W, height: H });
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); // model has no alpha
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  const rgba = ctx.getImageData(0, 0, W, H).data;
+  canvas.width = canvas.height = 0; // free Safari canvas memory now
+  return { rgba, W, H };
+}
+
+// ---- UI ----
+let results = [];
+
+function download(file) {
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+$('files').onchange = async () => {
+  const files = [...$('files').files];
+  if (!files.length) return;
+  $('files').disabled = true;
+  $('save').hidden = true;
+  $('list').replaceChildren();
+  results = [];
+  const lock = await navigator.wakeLock?.request('screen').catch(() => null);
+  const items = files.map(f => {
+    const li = document.createElement('li');
+    const text = document.createElement('div'), bar = document.createElement('progress');
+    text.textContent = f.name;
+    bar.max = 1; bar.value = 0; bar.setAttribute('aria-label', f.name);
+    li.append(text, bar);
+    $('list').append(li);
+    return { li, text, bar };
+  });
+  try {
+    if (!session) {
+      $('status').textContent = 'Loading model (34 MB)...';
+      await load(navigator.gpu ? ['webgpu', 'wasm'] : ['wasm']);
+    }
+    for (const [n, file] of files.entries()) {
+      const { li, text, bar } = items[n];
+      const say = () => $('status').textContent = `Image ${n + 1}/${files.length} on ${backend}${backend === 'wasm' ? ' (slow)' : ''}`;
+      say();
+      try {
+        const { rgba, W, H } = await decode(file);
+        const run = () => upscale(rgba, W, H, session, p => bar.value = p);
+        let blob;
+        try { blob = await run(); }
+        catch (e) {
+          if (backend !== 'webgpu') throw e;
+          console.warn('WebGPU failed, using wasm', e);
+          await session.release().catch(() => {});
+          session = null;
+          await load(['wasm']);
+          say();
+          blob = await run();
+        }
+        const name = `${file.name.replace(/\.[^.]*$/, '')}_${n + 1}_4x.png`;
+        const out = new File([blob], name, { type: 'image/png' });
+        results.push(out);
+        const link = Object.assign(document.createElement('a'), { href: '#', textContent: `Download ${W * K}x${H * K}` });
+        link.onclick = e => { e.preventDefault(); download(out); };
+        li.append(link);
+      } catch (e) {
+        text.textContent = `${file.name}: ${e.message}`;
+      }
+    }
+    $('status').textContent = `Done: ${results.length}/${files.length}`;
+  } catch (e) {
+    $('status').textContent = e.message;
+  } finally {
+    lock?.release();
+    $('files').disabled = false;
+    $('files').value = '';
+    $('save').hidden = !results.length;
+  }
+};
+
+// share() needs a fresh tap, so it cannot run automatically after processing
+$('save').onclick = async () => {
+  if (navigator.canShare?.({ files: results })) {
+    try { await navigator.share({ files: results }); return; }
+    catch (e) { if (e.name === 'AbortError') return; console.warn(e); }
+  }
+  results.forEach(download);
+};
+
+// self-check: open index.html?test
+if (location.search === '?test') {
+  const ok = (cond, msg) => { if (!cond) throw new Error('self-test: ' + msg); };
+  for (let i = 0; i < 256; i++) ok(Math.abs(fromHalf(toHalf(i / 255)) - i / 255) < 3e-4, 'half ' + i);
+  for (const n of [T, T + 1, 500, 1921]) {
+    const p = positions(n), w = weights(p, n), sum = new Float32Array(n * K);
+    p.forEach((x, k) => w[k].forEach((v, i) => sum[x * K + i] += v));
+    ok(sum.every(v => Math.abs(v - 1) < 1e-5), 'weights ' + n);
+  }
+  $('status').textContent = 'Self-test passed';
+}
+</script>
+</body>
+</html>
