@@ -29,33 +29,15 @@
 <p id="status" role="status">Keep this screen open while it works.</p>
 <ul id="list"></ul>
 <button id="save" hidden>Save to Photos</button>
-<footer>Runs on your device. Model: <a href="https://openmodeldb.info/models/4x-IllustrationJaNai-V1-ESRGAN">IllustrationJaNai V1</a> by the-database, FP16 ONNX conversion, CC BY-NC-SA 4.0.</footer>
+<footer>Runs on your device. Model: <a href="https://openmodeldb.info/models/4x-IllustrationJaNai-V1-ESRGAN">IllustrationJaNai V1</a> by the-database, INT8-weight ONNX conversion, CC BY-NC-SA 4.0.</footer>
 
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js" integrity="sha384-vdDj+w5K0qlH8UgWJk1y/VQKvheIizpzLGonwCzeCc+ch0GiyjYbnJQvPvRKkbxn" crossorigin="anonymous"></script>
 <script>
 'use strict';
-const T = 128;            // tile size, must match the ONNX export
-const O = 16;             // tile overlap
+const T = 64;             // tile size, must match the ONNX export
+const O = 8;              // tile overlap
 const K = 4;              // scale
 const MAX_PIXELS = 6e6;   // shortcut: input cap for iPhone RAM and time, raise if newer phones cope
 const $ = id => document.getElementById(id);
-
-// ---- float16 ----
-function toHalf(v) {      // v in [0, 1]
-  const u = new Uint32Array(new Float32Array([v]).buffer)[0];
-  const e = (u >>> 23) - 112;
-  return e <= 0 ? 0 : (e << 10) + (((u & 0x7fffff) + 0x1000) >>> 13);
-}
-function fromHalf(h) {
-  const e = (h >> 10) & 31, m = h & 1023, s = h & 0x8000 ? -1 : 1;
-  if (e === 31) return m ? NaN : s * Infinity;
-  return s * (e ? 2 ** (e - 15) * (1 + m / 1024) : m * 2 ** -24);
-}
-// ORT wants Float16Array where the browser has it, raw bits in Uint16Array otherwise.
-const BYTE = typeof Float16Array === 'function'
-  ? Float16Array.from({ length: 256 }, (_, i) => i / 255)
-  : Uint16Array.from({ length: 256 }, (_, i) => toHalf(i / 255));
-const toFloat32 = d => d instanceof Uint16Array ? Float32Array.from(d, fromHalf) : Float32Array.from(d);
 
 // ---- tiling ----
 function positions(n) {   // n >= T
@@ -111,7 +93,7 @@ async function upscale(rgba, W, H, session, onProgress) {
   const pw = Math.max(W, T), ph = Math.max(H, T);
   const xs = positions(pw), ys = positions(ph), wx = weights(xs, pw), wy = weights(ys, ph);
   const stride = pw * K * 3, band = new Float32Array(stride * T * K);
-  const input = new BYTE.constructor(3 * T * T);
+  const input = new Float32Array(3 * T * T);
   const png = pngWriter(W * K, H * K);
   let count = 0;
 
@@ -122,13 +104,12 @@ async function upscale(rgba, W, H, session, onProgress) {
       for (let j = 0; j < T; j++) {
         for (let i = 0; i < T; i++) {   // clamping pads images smaller than a tile
           const src = (Math.min(y0 + j, H - 1) * W + Math.min(x0 + i, W - 1)) * 4;
-          for (let ch = 0; ch < 3; ch++) input[ch * T * T + j * T + i] = BYTE[rgba[src + ch]];
+          for (let ch = 0; ch < 3; ch++) input[ch * T * T + j * T + i] = rgba[src + ch] / 255;
         }
       }
-      const tensor = new ort.Tensor('float16', input, [1, 3, T, T]);
+      const tensor = new ort.Tensor('float32', input, [1, 3, T, T]);
       const result = (await session.run({ [session.inputNames[0]]: tensor }))[session.outputNames[0]];
-      const out = toFloat32(await result.getData());
-      result.dispose();
+      const out = await result.getData();
       const n = T * K;
       for (let j = 0; j < n; j++) {
         for (let i = 0; i < n; i++) {
@@ -136,8 +117,10 @@ async function upscale(rgba, W, H, session, onProgress) {
           for (let ch = 0; ch < 3; ch++) band[d + ch] += out[ch * n * n + j * n + i] * w;
         }
       }
+      tensor.dispose();
+      result.dispose(); // after blending: dispose drops the data
       onProgress(++count / (xs.length * ys.length));
-      await new Promise(f => setTimeout(f)); // let Safari paint
+      await new Promise(f => setTimeout(f, 10)); // let Safari paint and collect garbage
     }
 
     // rows above the next tile row are final
@@ -163,14 +146,38 @@ async function upscale(rgba, W, H, session, onProgress) {
 }
 
 // ---- model ----
-ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
-ort.env.wasm.numThreads = 1; // GitHub Pages cannot send the headers threads need
+const CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+// The WebGPU build can get an iOS tab killed, which no catch sees. A flag left behind means it did: use plain WASM.
+const FLAG = 'gpu-attempt';
+let useGpu = !!navigator.gpu;
+try {
+  if (location.search === '?gpu') localStorage.removeItem(FLAG);
+  if (localStorage.getItem(FLAG)) useGpu = false;
+} catch {}
+const flag = on => { try { if (useGpu) on ? localStorage.setItem(FLAG, '1') : localStorage.removeItem(FLAG); } catch {} };
+
+function script(file, integrity) {
+  return new Promise((ok, fail) => document.head.append(Object.assign(document.createElement('script'), {
+    src: CDN + file, integrity, crossOrigin: 'anonymous', onload: ok, onerror: () => fail(new Error('Cannot load ' + file))
+  })));
+}
 let session, backend;
 async function load(backends) {
+  if (!window.ort) {
+    await (useGpu
+      ? script('ort.webgpu.min.js', 'sha384-vdDj+w5K0qlH8UgWJk1y/VQKvheIizpzLGonwCzeCc+ch0GiyjYbnJQvPvRKkbxn')
+      : script('ort.wasm.min.js', 'sha384-tNxIwEqSlcdvKtUte98AsccPbDKM958LBXB/+3BLS42TTihXHKTWgdqPqXI/lot8'));
+    ort.env.wasm.wasmPaths = CDN;
+    ort.env.wasm.numThreads = 1; // threads cost RAM, and GitHub Pages cannot enable them anyway
+  }
   let error;
   for (const name of backends) {
     try {
-      session = await ort.InferenceSession.create('esrgan.onnx', { executionProviders: [name] });
+      session = await ort.InferenceSession.create('esrgan.onnx?v=2', {
+        executionProviders: [name],
+        // folding would expand the int8 weights to float32 and keep them in RAM
+        extra: { optimization: { disable_specified_optimizers: 'ConstantFolding' } }
+      });
       backend = name;
       return;
     } catch (e) { error = e; console.warn(name, e); }
@@ -219,9 +226,10 @@ $('files').onchange = async () => {
     return { li, text, bar };
   });
   try {
+    flag(true);
     if (!session) {
-      $('status').textContent = 'Loading model (34 MB)...';
-      await load(navigator.gpu ? ['webgpu', 'wasm'] : ['wasm']);
+      $('status').textContent = 'Loading model (17 MB)...';
+      await load(useGpu ? ['webgpu', 'wasm'] : ['wasm']);
     }
     for (const [n, file] of files.entries()) {
       const { li, text, bar } = items[n];
@@ -229,7 +237,10 @@ $('files').onchange = async () => {
       say();
       try {
         const { rgba, W, H } = await decode(file);
-        const run = () => upscale(rgba, W, H, session, p => bar.value = p);
+        const run = () => upscale(rgba, W, H, session, p => {
+          bar.value = p;
+          text.textContent = `${file.name} ${Math.floor(p * 100)}%`;
+        });
         let blob;
         try { blob = await run(); }
         catch (e) {
@@ -255,6 +266,7 @@ $('files').onchange = async () => {
   } catch (e) {
     $('status').textContent = e.message;
   } finally {
+    flag(false);
     lock?.release();
     $('files').disabled = false;
     $('files').value = '';
@@ -274,7 +286,6 @@ $('save').onclick = async () => {
 // self-check: open index.html?test
 if (location.search === '?test') {
   const ok = (cond, msg) => { if (!cond) throw new Error('self-test: ' + msg); };
-  for (let i = 0; i < 256; i++) ok(Math.abs(fromHalf(toHalf(i / 255)) - i / 255) < 3e-4, 'half ' + i);
   for (const n of [T, T + 1, 500, 1921]) {
     const p = positions(n), w = weights(p, n), sum = new Float32Array(n * K);
     p.forEach((x, k) => w[k].forEach((v, i) => sum[x * K + i] += v));
